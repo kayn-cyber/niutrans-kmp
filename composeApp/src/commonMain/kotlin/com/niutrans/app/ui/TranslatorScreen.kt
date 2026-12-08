@@ -59,8 +59,9 @@ import com.niutrans.app.model.LanguageOption
 import com.niutrans.app.model.NIUTRANS_MAX_CHARS
 import com.niutrans.app.model.SUPPORTED_LANGUAGES
 import com.niutrans.app.model.TARGET_LANGUAGES
-import com.niutrans.app.network.NiuTransClient
+import com.niutrans.app.model.TranslationProvider
 import com.niutrans.app.network.TranslationException
+import com.niutrans.app.network.TranslationService
 import com.niutrans.app.storage.ConfigStore
 import com.niutrans.app.storage.createConfigStore
 import kotlinx.coroutines.Job
@@ -82,7 +83,7 @@ fun TranslatorApp(
     isDesktop: Boolean = false,
     desktopControls: DesktopControls = DesktopControls(),
     configStore: ConfigStore = remember { createConfigStore() },
-    client: NiuTransClient = remember { NiuTransClient() },
+    translationService: TranslationService = remember { TranslationService() },
     onConfigChanged: (AppConfig) -> Unit = {},
 ) {
     var config by remember { mutableStateOf(configStore.load()) }
@@ -91,14 +92,27 @@ fun TranslatorApp(
     var isTranslating by remember { mutableStateOf(false) }
     var statusMessage by remember {
         mutableStateOf(
-            if (config.apiKey.isBlank()) "点右上角 ⚙ Key 配置密钥即可开始" else "准备就绪 ✨"
+            if (!config.hasRequiredCredentials()) "点右上角 ⚙ Key 配置密钥即可开始" else "准备就绪 ✨"
         )
     }
-    var isError by remember { mutableStateOf(config.apiKey.isBlank()) }
+    var isError by remember { mutableStateOf(!config.hasRequiredCredentials()) }
     var showSettings by remember { mutableStateOf(false) }
     var copiedFeedback by remember { mutableStateOf(false) }
 
-    val palette = if (config.isDarkTheme) DarkPalette else LightPalette
+    val basePalette = if (config.isDarkTheme) DarkPalette else LightPalette
+    val palette = if (isDesktop) {
+        val a = config.opacity.coerceIn(0.2f, 1f)
+        basePalette.copy(
+            bg = basePalette.bg.copy(alpha = a),
+            card = basePalette.card.copy(alpha = (a * 0.95f).coerceIn(0.15f, 1f)),
+            cardOut = basePalette.cardOut.copy(alpha = (a * 0.92f).coerceIn(0.15f, 1f)),
+            pill = basePalette.pill.copy(alpha = (a * 0.95f).coerceIn(0.25f, 1f)),
+            pinBg = basePalette.pinBg.copy(alpha = (a * 0.95f).coerceIn(0.3f, 1f)),
+            border = basePalette.border.copy(alpha = (a * 0.9f).coerceIn(0.2f, 1f)),
+        )
+    } else {
+        basePalette
+    }
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
     var debounceJob by remember { mutableStateOf<Job?>(null) }
@@ -116,8 +130,8 @@ fun TranslatorApp(
             isError = true
             return
         }
-        if (config.apiKey.isBlank()) {
-            statusMessage = "请先填写小牛翻译 API Key"
+        if (!config.hasRequiredCredentials()) {
+            statusMessage = "请先配置 ${config.provider.displayName} 密钥"
             isError = true
             showSettings = true
             return
@@ -127,16 +141,14 @@ fun TranslatorApp(
             isError = false
             statusMessage = "正在翻译中..."
             try {
-                val res = client.translate(
+                val res = translationService.translate(
                     text = cleaned,
-                    apiKey = config.apiKey,
-                    fromLang = config.fromLang,
-                    toLang = config.toLang,
+                    config = config,
                 )
                 targetText = res.tgtText
                 val fromName = SUPPORTED_LANGUAGES.find { it.code == res.fromLang }?.label ?: res.fromLang
                 val toName = SUPPORTED_LANGUAGES.find { it.code == res.toLang }?.label ?: res.toLang
-                statusMessage = "✨ $fromName → $toName"
+                statusMessage = "✨ ${config.provider.displayName} · $fromName → $toName"
                 isError = false
             } catch (e: TranslationException) {
                 statusMessage = e.message ?: "翻译失败"
@@ -159,15 +171,15 @@ fun TranslatorApp(
             modifier = Modifier
                 .fillMaxSize()
                 .then(if (!isDesktop) Modifier.safeDrawingPadding() else Modifier),
-            shape = if (isDesktop) RoundedCornerShape(16.dp) else RoundedCornerShape(0.dp),
-            color = palette.bg.copy(alpha = if (isDesktop) config.opacity else 1f),
+            shape = if (isDesktop) RoundedCornerShape(14.dp) else RoundedCornerShape(0.dp),
+            color = palette.bg,
             border = if (isDesktop) BorderStroke(1.dp, palette.border) else null,
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                    .padding(if (isDesktop) 8.dp else 12.dp),
+                verticalArrangement = Arrangement.spacedBy(if (isDesktop) 6.dp else 8.dp),
             ) {
                 // Header
                 desktopControls.headerContainer {
@@ -175,11 +187,22 @@ fun TranslatorApp(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(
-                            text = "✨ 小牛翻译",
-                            color = palette.text,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Bold,
+                        ProviderDropdown(
+                            selected = config.provider,
+                            palette = palette,
+                            prefix = "✨ ",
+                            onSelect = { nextProvider ->
+                                val updated = config.copy(provider = nextProvider)
+                                updateConfig(updated)
+                                if (!updated.hasRequiredCredentials()) {
+                                    isError = true
+                                    statusMessage = "请先配置 ${nextProvider.displayName} 密钥"
+                                    showSettings = true
+                                } else {
+                                    isError = false
+                                    statusMessage = "已切换至 ${nextProvider.displayName} ✨"
+                                }
+                            },
                         )
                         Spacer(Modifier.weight(1f))
 
@@ -234,13 +257,17 @@ fun TranslatorApp(
                     // Inline Settings Drawer
                     AnimatedVisibility(visible = showSettings) {
                         ApiKeyDrawer(
-                            initialKey = config.apiKey,
+                            config = config,
                             palette = palette,
-                            onSave = { newKey ->
-                                updateConfig(config.copy(apiKey = newKey.trim()))
+                            onSave = { updated ->
+                                updateConfig(updated)
                                 showSettings = false
-                                isError = false
-                                statusMessage = "API Key 已保存 ✨"
+                                isError = !updated.hasRequiredCredentials()
+                                statusMessage = if (updated.hasRequiredCredentials()) {
+                                    "${updated.provider.displayName} 配置已保存 ✨"
+                                } else {
+                                    "请先配置 ${updated.provider.displayName} 密钥"
+                                }
                             },
                         )
                     }
@@ -292,7 +319,14 @@ fun TranslatorApp(
                                 text = "💧${(config.opacity * 100).roundToInt()}%",
                                 bg = palette.pill,
                                 fg = palette.muted,
-                                onClick = desktopControls.onCycleOpacity,
+                                onClick = {
+                                    val levels = listOf(1.0f, 0.90f, 0.75f, 0.60f, 0.45f, 0.30f)
+                                    val next = levels.firstOrNull { config.opacity >= it - 0.03f }
+                                        ?.let { levels[(levels.indexOf(it) + 1) % levels.size] }
+                                        ?: levels.first()
+                                    updateConfig(config.copy(opacity = next))
+                                    desktopControls.onCycleOpacity()
+                                },
                             )
                         }
                     }
@@ -302,11 +336,11 @@ fun TranslatorApp(
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f),
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RoundedCornerShape(10.dp),
                         color = palette.card,
                         border = BorderStroke(1.dp, palette.border),
                     ) {
-                        Box(modifier = Modifier.fillMaxSize().padding(10.dp)) {
+                        Box(modifier = Modifier.fillMaxSize().padding(if (isDesktop) 8.dp else 10.dp)) {
                             if (sourceText.isEmpty()) {
                                 Text(
                                     text = "输入或粘贴想翻译的内容...",
@@ -357,24 +391,23 @@ fun TranslatorApp(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Button(
-                            onClick = { triggerTranslate() },
-                            enabled = !isTranslating,
-                            shape = RoundedCornerShape(10.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = palette.accent,
-                                contentColor = palette.accentFg,
-                            ),
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (isTranslating) palette.accent.copy(alpha = 0.6f) else palette.accent)
+                                .clickable(enabled = !isTranslating) { triggerTranslate() }
+                                .padding(horizontal = 12.dp, vertical = 5.dp),
+                            contentAlignment = Alignment.Center,
                         ) {
                             Text(
                                 text = if (isTranslating) "翻译中..." else "翻译",
-                                fontSize = 13.sp,
+                                color = palette.accentFg,
+                                fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold,
                             )
                         }
 
-                        Spacer(Modifier.width(6.dp))
+                        Spacer(Modifier.width(5.dp))
                         PillChip(
                             text = "📋 贴入即译",
                             bg = palette.pill,
@@ -391,7 +424,7 @@ fun TranslatorApp(
                             },
                         )
 
-                        Spacer(Modifier.width(6.dp))
+                        Spacer(Modifier.width(5.dp))
                         PillChip(
                             text = "清空",
                             bg = palette.pill,
@@ -408,7 +441,7 @@ fun TranslatorApp(
                         Text(
                             text = "${sourceText.trim().length}/$NIUTRANS_MAX_CHARS",
                             color = if (sourceText.trim().length > NIUTRANS_MAX_CHARS) palette.error else palette.muted,
-                            fontSize = 12.sp,
+                            fontSize = 11.sp,
                         )
                     }
 
@@ -417,7 +450,7 @@ fun TranslatorApp(
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f),
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RoundedCornerShape(10.dp),
                         color = palette.cardOut,
                         border = BorderStroke(1.dp, palette.border),
                     ) {
@@ -425,7 +458,7 @@ fun TranslatorApp(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .verticalScroll(rememberScrollState())
-                                .padding(10.dp),
+                                .padding(if (isDesktop) 8.dp else 10.dp),
                         ) {
                             Text(
                                 text = targetText,
@@ -478,10 +511,10 @@ private fun PillChip(
 ) {
     Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(9.dp))
+            .clip(RoundedCornerShape(7.dp))
             .background(bg)
             .clickable(onClick = onClick)
-            .padding(horizontal = 9.dp, vertical = 5.dp),
+            .padding(horizontal = 8.dp, vertical = 4.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(text = text, color = fg, fontSize = 12.sp, fontWeight = FontWeight.Medium)
@@ -524,13 +557,66 @@ private fun LanguageDropdown(
 }
 
 @Composable
-private fun ApiKeyDrawer(
-    initialKey: String,
+private fun ProviderDropdown(
+    selected: TranslationProvider,
     palette: AppPalette,
-    onSave: (String) -> Unit,
+    prefix: String = "",
+    onSelect: (TranslationProvider) -> Unit,
 ) {
-    var keyDraft by remember(initialKey) { mutableStateOf(initialKey) }
+    var expanded by remember { mutableStateOf(false) }
+
+    Box {
+        PillChip(
+            text = "$prefix${selected.displayName} ▾",
+            bg = palette.pinBg,
+            fg = palette.pinFg,
+            onClick = { expanded = true },
+        )
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            modifier = Modifier.background(palette.card),
+        ) {
+            TranslationProvider.entries.forEach { provider ->
+                DropdownMenuItem(
+                    text = {
+                        val suffix = if (provider.requiresKey) "" else " (免Key)"
+                        Text("${provider.displayName}$suffix", color = palette.text, fontSize = 13.sp)
+                    },
+                    onClick = {
+                        expanded = false
+                        onSelect(provider)
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ApiKeyDrawer(
+    config: AppConfig,
+    palette: AppPalette,
+    onSave: (AppConfig) -> Unit,
+) {
+    var provider by remember(config.provider) { mutableStateOf(config.provider) }
+    var niuKey by remember(config.apiKey) { mutableStateOf(config.apiKey) }
+    var deeplKey by remember(config.deeplApiKey) { mutableStateOf(config.deeplApiKey) }
+    var baiduId by remember(config.baiduAppId) { mutableStateOf(config.baiduAppId) }
+    var baiduSecret by remember(config.baiduSecret) { mutableStateOf(config.baiduSecret) }
+    var tencentId by remember(config.tencentSecretId) { mutableStateOf(config.tencentSecretId) }
+    var tencentKey by remember(config.tencentSecretKey) { mutableStateOf(config.tencentSecretKey) }
     var showKey by remember { mutableStateOf(false) }
+
+    fun buildUpdatedConfig(): AppConfig = config.copy(
+        provider = provider,
+        apiKey = niuKey.trim(),
+        deeplApiKey = deeplKey.trim(),
+        baiduAppId = baiduId.trim(),
+        baiduSecret = baiduSecret.trim(),
+        tencentSecretId = tencentId.trim(),
+        tencentSecretKey = tencentKey.trim(),
+    )
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -539,50 +625,149 @@ private fun ApiKeyDrawer(
         border = BorderStroke(1.dp, palette.border),
     ) {
         Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(
-                text = "🔑 小牛翻译 API Key：",
-                color = palette.text,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold,
-            )
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(palette.bg)
-                        .padding(horizontal = 8.dp, vertical = 7.dp),
-                ) {
-                    if (keyDraft.isEmpty()) {
-                        Text("粘贴你的 NiuTrans apikey", color = palette.muted, fontSize = 12.sp)
-                    }
-                    BasicTextField(
-                        value = keyDraft,
-                        onValueChange = { keyDraft = it },
-                        singleLine = true,
-                        visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
-                        textStyle = TextStyle(color = palette.text, fontSize = 13.sp),
-                        cursorBrush = SolidColor(palette.accent),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-                PillChip(
-                    text = "👁",
-                    bg = palette.pill,
-                    fg = palette.text,
-                    onClick = { showKey = !showKey },
+                Text(
+                    text = "🔑 ${provider.displayName} 凭据配置：",
+                    color = palette.text,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
                 )
-                PillChip(
-                    text = "保存",
-                    bg = palette.accent,
-                    fg = palette.accentFg,
-                    onClick = { onSave(keyDraft) },
+                ProviderDropdown(
+                    selected = provider,
+                    palette = palette,
+                    onSelect = { provider = it },
                 )
             }
+
+            when (provider) {
+                TranslationProvider.NIUTRANS -> {
+                    CredentialInputRow(
+                        value = niuKey,
+                        placeholder = "粘贴你的 NiuTrans apikey",
+                        showValue = showKey,
+                        palette = palette,
+                        onValueChange = { niuKey = it },
+                        trailing = {
+                            PillChip("👁", palette.pill, palette.text) { showKey = !showKey }
+                            PillChip("保存", palette.accent, palette.accentFg) { onSave(buildUpdatedConfig()) }
+                        },
+                    )
+                }
+
+                TranslationProvider.DEEPL -> {
+                    CredentialInputRow(
+                        value = deeplKey,
+                        placeholder = "粘贴 DeepL Key（:fx 免费版自动识别）",
+                        showValue = showKey,
+                        palette = palette,
+                        onValueChange = { deeplKey = it },
+                        trailing = {
+                            PillChip("👁", palette.pill, palette.text) { showKey = !showKey }
+                            PillChip("保存", palette.accent, palette.accentFg) { onSave(buildUpdatedConfig()) }
+                        },
+                    )
+                }
+
+                TranslationProvider.BAIDU -> {
+                    CredentialInputRow(
+                        value = baiduId,
+                        placeholder = "百度翻译 APP ID",
+                        showValue = true,
+                        palette = palette,
+                        onValueChange = { baiduId = it },
+                    )
+                    CredentialInputRow(
+                        value = baiduSecret,
+                        placeholder = "百度翻译密钥 (Secret)",
+                        showValue = showKey,
+                        palette = palette,
+                        onValueChange = { baiduSecret = it },
+                        trailing = {
+                            PillChip("👁", palette.pill, palette.text) { showKey = !showKey }
+                            PillChip("保存", palette.accent, palette.accentFg) { onSave(buildUpdatedConfig()) }
+                        },
+                    )
+                }
+
+                TranslationProvider.TENCENT -> {
+                    CredentialInputRow(
+                        value = tencentId,
+                        placeholder = "腾讯云 SecretId",
+                        showValue = true,
+                        palette = palette,
+                        onValueChange = { tencentId = it },
+                    )
+                    CredentialInputRow(
+                        value = tencentKey,
+                        placeholder = "腾讯云 SecretKey",
+                        showValue = showKey,
+                        palette = palette,
+                        onValueChange = { tencentKey = it },
+                        trailing = {
+                            PillChip("👁", palette.pill, palette.text) { showKey = !showKey }
+                            PillChip("保存", palette.accent, palette.accentFg) { onSave(buildUpdatedConfig()) }
+                        },
+                    )
+                }
+
+                TranslationProvider.GOOGLE -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = "Google 翻译免 Key 直接使用（国内环境可能需要代理）",
+                            color = palette.muted,
+                            fontSize = 12.sp,
+                            modifier = Modifier.weight(1f),
+                        )
+                        PillChip("启用", palette.accent, palette.accentFg) { onSave(buildUpdatedConfig()) }
+                    }
+                }
+            }
         }
+    }
+}
+
+@Composable
+private fun CredentialInputRow(
+    value: String,
+    placeholder: String,
+    showValue: Boolean,
+    palette: AppPalette,
+    onValueChange: (String) -> Unit,
+    trailing: @Composable () -> Unit = {},
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .clip(RoundedCornerShape(8.dp))
+                .background(palette.bg)
+                .padding(horizontal = 8.dp, vertical = 7.dp),
+        ) {
+            if (value.isEmpty()) {
+                Text(placeholder, color = palette.muted, fontSize = 12.sp)
+            }
+            BasicTextField(
+                value = value,
+                onValueChange = onValueChange,
+                singleLine = true,
+                visualTransformation = if (showValue) VisualTransformation.None else PasswordVisualTransformation(),
+                textStyle = TextStyle(color = palette.text, fontSize = 13.sp),
+                cursorBrush = SolidColor(palette.accent),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        trailing()
     }
 }

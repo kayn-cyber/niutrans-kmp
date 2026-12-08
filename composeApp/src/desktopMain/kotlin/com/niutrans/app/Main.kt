@@ -42,15 +42,6 @@ fun main() = application {
                     config = updated
                     store.save(updated)
                 },
-                onCycleOpacity = {
-                    val levels = listOf(1.0f, 0.92f, 0.82f, 0.72f)
-                    val next = levels.firstOrNull { config.opacity >= it - 0.03f }
-                        ?.let { levels[(levels.indexOf(it) + 1) % levels.size] }
-                        ?: levels.first()
-                    val updated = config.copy(opacity = next)
-                    config = updated
-                    store.save(updated)
-                },
                 onToggleMiniMode = {
                     isMiniMode = !isMiniMode
                     windowState.size = if (isMiniMode) {
